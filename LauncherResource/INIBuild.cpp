@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <algorithm>
 #include <cctype>
@@ -268,6 +269,266 @@ std::string build_disabled_addons_value(const std::filesystem::path& addonsDir, 
     return result;
 }
 
+static const char* const KNOWN_ADDONS_KEY = "HoYoShade_KnownAddons";
+
+std::vector<std::string> split_ini_list(const std::string& value) {
+    std::vector<std::string> items;
+    std::stringstream ss(value);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        item = trim_copy(item);
+        if (!item.empty()) {
+            items.push_back(item);
+        }
+    }
+    return items;
+}
+
+std::string join_ini_list(const std::vector<std::string>& items) {
+    std::string result;
+    for (const auto& item : items) {
+        if (!result.empty()) {
+            result += ',';
+        }
+        result += item;
+    }
+    return result;
+}
+
+// Collect add-on files in the given directory, sorted by file name.
+// A missing directory is valid and means there are no add-ons (e.g. a minimal install without any add-ons).
+// Returns false if the directory could not be enumerated completely.
+bool collect_addon_files(const std::filesystem::path& addonsDir, std::vector<std::filesystem::path>& outFiles) {
+    std::error_code ec;
+    const std::filesystem::file_status status = std::filesystem::status(addonsDir, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        return true;
+    }
+    if (ec || status.type() != std::filesystem::file_type::directory) {
+        return false;
+    }
+
+    std::filesystem::directory_iterator it(addonsDir, std::filesystem::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        return false;
+    }
+
+    for (const std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+        if (ec) {
+            return false;
+        }
+        if (it->is_regular_file(ec) && has_addon_extension(it->path())) {
+            outFiles.push_back(it->path());
+        }
+    }
+    if (ec) {
+        return false;
+    }
+
+    std::sort(outFiles.begin(), outFiles.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        return to_lower_copy(a.filename().u8string()) < to_lower_copy(b.filename().u8string());
+    });
+    return true;
+}
+
+// Read the file names of the add-ons ReShade found in its last session from its log file.
+// INIBuild runs before ReShade is injected, so the log in the target directory is the one of the previous session.
+// Returns false if the log does not exist or does not show that ReShade searched for add-ons in that session.
+bool read_addons_from_reshade_log(const std::filesystem::path& logPath, std::unordered_set<std::string>& outFiles) {
+    std::ifstream input(logPath, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+
+    // Formats used by ReShade (see 'reshade::load_addons' in ReShade's 'addon_manager.cpp')
+    struct log_pattern { const char* prefix; const char* suffix; };
+    static const log_pattern patterns[] = {
+        { "Loading add-on from '", "' ..." },
+        { "Skipped loading add-on from '", "' because" },
+    };
+
+    bool searched = false;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.find("Searching for add-ons") != std::string::npos) {
+            searched = true;
+            continue;
+        }
+
+        for (const auto& pattern : patterns) {
+            const size_t prefixPos = line.find(pattern.prefix);
+            if (prefixPos == std::string::npos) {
+                continue;
+            }
+            const size_t start = prefixPos + std::strlen(pattern.prefix);
+            const size_t end = line.rfind(pattern.suffix);
+            if (end == std::string::npos || end <= start) {
+                break;
+            }
+            const std::string path = line.substr(start, end - start);
+            const size_t slash = path.find_last_of("\\/");
+            outFiles.insert(to_lower_copy(slash == std::string::npos ? path : path.substr(slash + 1)));
+            break;
+        }
+    }
+
+    return searched;
+}
+
+// Disable add-ons that appeared since the last run.
+//
+// The "[ADDON] HoYoShade_KnownAddons" key records every add-on file seen before. An add-on file that is
+// neither in that list nor whitelisted is new, so it gets appended to "DisabledAddons". Add-ons that were
+// already known are left alone, which keeps any choice the user made in the ReShade overlay.
+//
+// If the key does not exist yet (first run with this logic, e.g. after upgrading from an older release),
+// the ReShade.log of the last session decides instead: add-ons ReShade found back then count as known,
+// anything else was installed since and is new. Without a usable log, the current add-ons are only
+// recorded, so existing user choices are never overridden.
+//
+// Returns true if "lines" was modified.
+bool maintain_known_addons(std::vector<std::string>& lines, const std::filesystem::path& addonsDir, const std::filesystem::path& logPath, const std::unordered_set<std::string>& whitelist) {
+    std::vector<std::filesystem::path> addonFiles;
+    if (!collect_addon_files(addonsDir, addonFiles)) {
+        // Never touch the add-on lists based on an incomplete scan
+        std::cerr << "Warning: Unable to enumerate add-on directory, skipping add-on maintenance: " << addonsDir.u8string() << std::endl;
+        return false;
+    }
+
+    const size_t npos = std::string::npos;
+    size_t addonSectionLine = npos;
+    size_t insertPos = npos; // Line after the last non-empty line of the [ADDON] section
+    size_t disabledLine = npos;
+    size_t knownLine = npos;
+    std::string disabledValue;
+    std::string knownValue;
+
+    bool inAddonSection = false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string t = trim_copy(lines[i]);
+        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+            inAddonSection = to_lower_copy(trim_copy(t.substr(1, t.size() - 2))) == "addon";
+            if (inAddonSection && addonSectionLine == npos) {
+                addonSectionLine = i;
+                insertPos = i + 1;
+            }
+            continue;
+        }
+        if (!inAddonSection || t.empty()) {
+            continue;
+        }
+
+        insertPos = i + 1;
+
+        const size_t eq = t.find('=');
+        if (eq == npos) {
+            continue;
+        }
+        const std::string key = trim_copy(t.substr(0, eq));
+        if (key == "DisabledAddons" && disabledLine == npos) {
+            disabledLine = i;
+            disabledValue = t.substr(eq + 1);
+        }
+        else if (key == KNOWN_ADDONS_KEY && knownLine == npos) {
+            knownLine = i;
+            knownValue = t.substr(eq + 1);
+        }
+    }
+
+    const bool knownExists = (knownLine != npos);
+
+    std::unordered_set<std::string> known;
+    for (const auto& name : split_ini_list(knownValue)) {
+        known.insert(to_lower_copy(name));
+    }
+
+    bool useLastSession = false;
+    std::unordered_set<std::string> lastSessionAddons;
+    if (!knownExists) {
+        useLastSession = read_addons_from_reshade_log(logPath, lastSessionAddons);
+        if (useLastSession) {
+            std::cout << "No add-on history found, using last session's ReShade.log to detect new add-ons." << std::endl;
+        }
+        else {
+            std::cout << "No add-on history found and no usable ReShade.log, recording current add-ons only." << std::endl;
+        }
+    }
+
+    std::vector<std::string> disabled = split_ini_list(disabledValue);
+    std::unordered_set<std::string> disabledFiles;
+    for (const auto& entry : disabled) {
+        const size_t at = entry.find('@');
+        if (at != npos) {
+            disabledFiles.insert(to_lower_copy(trim_copy(entry.substr(at + 1))));
+        }
+    }
+
+    bool disabledChanged = false;
+    std::vector<std::string> newKnown;
+    for (const auto& addonPath : addonFiles) {
+        const std::string fileName = addonPath.filename().u8string();
+        const std::string fileNameLower = to_lower_copy(fileName);
+        newKnown.push_back(fileName);
+
+        const bool seenBefore = knownExists
+            ? known.count(fileNameLower) != 0
+            : (!useLastSession || lastSessionAddons.count(fileNameLower) != 0);
+
+        if (seenBefore ||
+            whitelist.count(fileNameLower) != 0 ||
+            disabledFiles.count(fileNameLower) != 0) {
+            continue;
+        }
+
+        // A new add-on: disable it by default
+        disabled.push_back(resolve_addon_label(addonPath) + '@' + fileName);
+        disabledFiles.insert(fileNameLower);
+        disabledChanged = true;
+        std::cout << "New add-on disabled by default: " << fileName << std::endl;
+    }
+
+    const std::string newKnownValue = join_ini_list(newKnown);
+    const bool knownChanged = !knownExists || join_ini_list(split_ini_list(knownValue)) != newKnownValue;
+
+    if (!disabledChanged && !knownChanged) {
+        return false;
+    }
+
+    const std::string disabledText = "DisabledAddons=" + join_ini_list(disabled);
+    const std::string knownText = std::string(KNOWN_ADDONS_KEY) + '=' + newKnownValue;
+
+    if (addonSectionLine == npos) {
+        if (!lines.empty() && !trim_copy(lines.back()).empty()) {
+            lines.push_back("");
+        }
+        lines.push_back("[ADDON]");
+        lines.push_back(disabledText);
+        lines.push_back(knownText);
+        return true;
+    }
+
+    std::vector<std::string> toInsert;
+    if (disabledChanged) {
+        if (disabledLine != npos) {
+            lines[disabledLine] = disabledText;
+        }
+        else {
+            toInsert.push_back(disabledText);
+        }
+    }
+    if (knownChanged) {
+        if (knownLine != npos) {
+            lines[knownLine] = knownText;
+        }
+        else {
+            toInsert.push_back(knownText);
+        }
+    }
+    lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insertPos), toInsert.begin(), toInsert.end());
+
+    return true;
+}
+
 bool build_root_reshade_ini(const std::filesystem::path& rootDir, const std::filesystem::path& launcherDir) {
     std::string a = rootDir.u8string();
 #ifdef _WIN32
@@ -413,7 +674,8 @@ bool maintain_target_reshade_ini(const std::filesystem::path& rootDir, const std
         }
     }
 
-    // If target ReShade.ini does not exist, copy root ReShade.ini to target
+    // If target ReShade.ini does not exist, copy root ReShade.ini to target, then maintain the copy below
+    // (this records the current add-ons as known, so the next update can detect new ones)
     if (!std::filesystem::exists(targetIni, ec)) {
         std::filesystem::copy_file(rootIni, targetIni, std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
@@ -421,7 +683,6 @@ bool maintain_target_reshade_ini(const std::filesystem::path& rootDir, const std
             return false;
         }
         std::cout << "ReShade.ini successfully copied to target directory." << std::endl;
-        return true;
     }
 
     // Target ReShade.ini exists, inspect and maintain it
@@ -435,6 +696,7 @@ bool maintain_target_reshade_ini(const std::filesystem::path& rootDir, const std
     std::string line;
     bool bypass_effect_check = false;
     bool bypass_depth_check = false;
+    bool bypass_addon_check = false;
 
     while (std::getline(infile, line)) {
         if (!line.empty() && line.back() == '\r') {
@@ -445,6 +707,9 @@ bool maintain_target_reshade_ini(const std::filesystem::path& rootDir, const std
         }
         if (line.find("HoYoShade_BypassDepthCheck=1") != std::string::npos) {
             bypass_depth_check = true;
+        }
+        if (line.find("HoYoShade_BypassAddonCheck=1") != std::string::npos) {
+            bypass_addon_check = true;
         }
         lines.push_back(line);
     }
@@ -526,6 +791,14 @@ bool maintain_target_reshade_ini(const std::filesystem::path& rootDir, const std
                     changed = true;
                 }
             }
+        }
+    }
+
+    // 3. Disable add-ons that are new since the last run
+    if (!bypass_addon_check) {
+        const std::unordered_set<std::string> whitelist = load_addon_whitelist(launcherDir / "AddonWhitelist.txt");
+        if (maintain_known_addons(lines, rootDir / "reshade-shaders" / "Addons", targetDir / "ReShade.log", whitelist)) {
+            changed = true;
         }
     }
 
