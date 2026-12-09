@@ -26,6 +26,27 @@ jobs:
           echo "Compiling inject_mod..."
           cl /EHsc /std:c++17 /source-charset:utf-8 inject_mod.cpp /Fe:inject.exe /link /subsystem:console
 
+      - name: Download Copyrights Add-ons
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # Fetch the 32/64-bit add-ons from the latest release of ReShade_Addons_Copyrights
+          mkdir -p addons_download
+          gh release download \
+            --repo HoYoShade-Dev/ReShade_Addons_Copyrights \
+            --pattern "HoYoShade_Copyrights.addon32" \
+            --pattern "HoYoShade_Copyrights.addon64" \
+            --dir addons_download \
+            --clobber
+          for f in HoYoShade_Copyrights.addon32 HoYoShade_Copyrights.addon64; do
+            if [ ! -s "addons_download/$f" ]; then
+              echo "Error: $f not found in latest release of ReShade_Addons_Copyrights" >&2
+              exit 1
+            fi
+          done
+          ls -la addons_download
+
       - name: Prepare HoYoShade Package
         shell: pwsh
         run: |
@@ -38,10 +59,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$dist\reshade-shaders\Addons"
           New-Item -ItemType Directory -Force -Path "$dist\reshade-shaders\Shaders"
           New-Item -ItemType Directory -Force -Path "$dist\reshade-shaders\Textures"
-          
+
+          # Copyrights add-ons (whitelisted in AddonWhitelist.txt)
+          Copy-Item -Path "addons_download\HoYoShade_Copyrights.addon32" -Destination "$dist\reshade-shaders\Addons\"
+          Copy-Item -Path "addons_download\HoYoShade_Copyrights.addon64" -Destination "$dist\reshade-shaders\Addons\"
+
           # Copy InjectResource
           Copy-Item -Path "InjectResource" -Destination "$dist" -Recurse
-          
+
           # Get Presets
           git clone --depth 1 https://github.com/HoYoShade-Dev/HoYoShade.Presets.git "$dist\Presets"
           if (Test-Path "$dist\Presets\.git") { Remove-Item "$dist\Presets\.git" -Recurse -Force }
@@ -77,10 +102,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$dist\reshade-shaders\Addons"
           New-Item -ItemType Directory -Force -Path "$dist\reshade-shaders\Shaders"
           New-Item -ItemType Directory -Force -Path "$dist\reshade-shaders\Textures"
-          
+
+          # Copyrights add-ons (whitelisted in AddonWhitelist.txt)
+          Copy-Item -Path "addons_download\HoYoShade_Copyrights.addon32" -Destination "$dist\reshade-shaders\Addons\"
+          Copy-Item -Path "addons_download\HoYoShade_Copyrights.addon64" -Destination "$dist\reshade-shaders\Addons\"
+
           # Copy InjectResource
           Copy-Item -Path "InjectResource" -Destination "$dist" -Recurse
-          
+
           # LauncherResource & Compiled exe & Source
           New-Item -ItemType Directory -Force -Path "$dist\LauncherResource"
           Copy-Item -Path "INIBuild.exe" -Destination "$dist\LauncherResource\"
